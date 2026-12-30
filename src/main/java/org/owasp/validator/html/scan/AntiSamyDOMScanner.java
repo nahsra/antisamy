@@ -821,7 +821,7 @@ public class AntiSamyDOMScanner extends AbstractAntiSamyScanner {
       return ""; // vacancy test.
     }
     invalidXmlCharsMatcher.reset(in);
-    return invalidXmlCharsMatcher.matches() ? invalidXmlCharsMatcher.replaceAll("") : in;
+    return invalidXmlCharsMatcher.find() ? invalidXmlCharsMatcher.replaceAll("") : in;
   }
 
   /**
