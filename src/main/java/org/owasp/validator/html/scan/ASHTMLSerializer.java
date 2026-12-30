@@ -242,9 +242,8 @@ public class ASHTMLSerializer extends DefaultHandler2 {
         if (!format.isPreserveEmptyAttributes() && (value == null || value.isEmpty())) {
           continue;
         }
-        if (!BOOLEAN_ATTRIBUTES
-            .getOrDefault(htmlName, Collections.emptySet())
-            .contains(attributeName)) {
+        Set<String> booleanAttributes = BOOLEAN_ATTRIBUTES.get(htmlName);
+        if (booleanAttributes == null || !booleanAttributes.contains(attributeName)) {
           output.print("=\"");
           writeEscaped(value == null ? "" : value);
           output.print("\"");
