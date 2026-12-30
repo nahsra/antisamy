@@ -25,6 +25,7 @@
 
 package org.owasp.validator.html.scan;
 
+import java.io.IOException;
 import java.io.Writer;
 import java.util.ArrayList;
 import java.util.List;
@@ -38,6 +39,8 @@ import org.owasp.validator.html.Policy;
 import org.owasp.validator.html.PolicyException;
 import org.owasp.validator.html.ScanException;
 import org.owasp.validator.html.util.ErrorMessageUtil;
+import org.w3c.dom.DocumentFragment;
+import org.xml.sax.ContentHandler;
 
 /**
  * This class defines the basic structure for each type of AntiSamy scanner. All the
@@ -116,6 +119,16 @@ public abstract class AbstractAntiSamyScanner {
   protected org.apache.xml.serialize.HTMLSerializer getHTMLSerializer(
       Writer w, OutputFormat format) {
     return new ASHTMLSerializer(w, format, policy);
+  }
+
+  /** Serializes a sanitized fragment using this scanner's policy and output settings. */
+  protected void serializeHtml(DocumentFragment fragment, Writer writer) throws IOException {
+    getHTMLSerializer(writer, getOutputFormat()).serialize(fragment);
+  }
+
+  /** Returns a SAX handler that writes sanitized HTML using this scanner's output settings. */
+  protected ContentHandler getHtmlContentHandler(Writer writer) {
+    return getHTMLSerializer(writer, getOutputFormat());
   }
 
   protected String trim(String original, String cleaned) {

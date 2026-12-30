@@ -185,12 +185,7 @@ public class AntiSamyDOMScanner extends AbstractAntiSamyScanner {
 
       StringWriter out = new StringWriter();
 
-      @SuppressWarnings("deprecation")
-      org.apache.xml.serialize.OutputFormat format = getOutputFormat();
-
-      //noinspection deprecation
-      org.apache.xml.serialize.HTMLSerializer serializer = getHTMLSerializer(out, format);
-      serializer.serialize(dom);
+      serializeHtml(dom, out);
 
       /*
        * Get the String out of the StringWriter and rip out the XML

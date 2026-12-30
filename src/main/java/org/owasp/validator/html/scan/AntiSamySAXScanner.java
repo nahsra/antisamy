@@ -227,12 +227,7 @@ public class AntiSamySAXScanner extends AbstractAntiSamyScanner {
       transformer.setOutputProperty(OutputKeys.OMIT_XML_DECLARATION, omitXml ? "yes" : "no");
       transformer.setOutputProperty(OutputKeys.METHOD, "html");
 
-      //noinspection deprecation
-      final org.apache.xml.serialize.OutputFormat format = getOutputFormat();
-      //noinspection deprecation
-      final org.apache.xml.serialize.HTMLSerializer serializer = getHTMLSerializer(writer, format);
-
-      transformer.transform(source, new SAXResult(serializer));
+      transformer.transform(source, new SAXResult(getHtmlContentHandler(writer)));
       errorMessages.clear();
       errorMessages.addAll(cachedItem.magicSAXFilter.getErrorMessages());
       cachedItems.add(cachedItem);
