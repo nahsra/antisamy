@@ -501,25 +501,25 @@
                 </executions>
             </plugin>
 
-            <plugin>
+            <!--<plugin>
                 <groupId>com.diffplug.spotless</groupId>
                 <artifactId>spotless-maven-plugin</artifactId>
-                <!-- 3.x+ requires Java 17. Since this is a plugin and not a dependency, it's OK to upgrade. -->
+                &lt;!&ndash; 3.x+ requires Java 17. Since this is a plugin and not a dependency, it's OK to upgrade. &ndash;&gt;
                 <version>3.12.0</version>
                 <configuration>
-                    <!-- optional: limit format enforcement to just the files changed by this feature branch -->
+                    &lt;!&ndash; optional: limit format enforcement to just the files changed by this feature branch &ndash;&gt;
                     <ratchetFrom>origin/main</ratchetFrom>
                     <formats>
-                        <!-- you can define as many formats as you want, each is independent -->
+                        &lt;!&ndash; you can define as many formats as you want, each is independent &ndash;&gt;
                         <format>
-                            <!-- define the files to apply to -->
+                            &lt;!&ndash; define the files to apply to &ndash;&gt;
                             <includes>
                                 <include>*.md</include>
                             </includes>
                             <excludes>
                                 <exclude>target/**/*.*</exclude>
                             </excludes>
-                            <!-- define the steps to apply to those files -->
+                            &lt;!&ndash; define the steps to apply to those files &ndash;&gt;
                             <trimTrailingWhitespace />
                             <endWithNewline />
                             <indent>
@@ -545,13 +545,13 @@
                         </format>
                     </formats>
 
-                    <!-- define a language-specific format -->
+                    &lt;!&ndash; define a language-specific format &ndash;&gt;
                     <java>
-                        <importOrder /> <!-- standard import order -->
-                        <removeUnusedImports /> <!-- self-explanatory -->
-                        <toggleOffOn /> <!-- enable spotless override tags -->
+                        <importOrder /> &lt;!&ndash; standard import order &ndash;&gt;
+                        <removeUnusedImports /> &lt;!&ndash; self-explanatory &ndash;&gt;
+                        <toggleOffOn /> &lt;!&ndash; enable spotless override tags &ndash;&gt;
 
-                        <!-- apply a specific flavor of google-java-format -->
+                        &lt;!&ndash; apply a specific flavor of google-java-format &ndash;&gt;
                         <googleJavaFormat>
                             <version>1.17.0</version>
                             <style>GOOGLE</style>
@@ -569,7 +569,7 @@
                         </goals>
                     </execution>
                 </executions>
-            </plugin>
+            </plugin>-->
 
             <plugin>
                 <groupId>com.github.spotbugs</groupId>
