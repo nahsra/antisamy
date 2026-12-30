@@ -2,12 +2,15 @@ package org.owasp.validator.html.scan;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.io.StringWriter;
+import java.io.Writer;
 import java.nio.charset.StandardCharsets;
-import org.apache.xml.serialize.OutputFormat;
+import java.util.Collections;
 import org.htmlunit.cyberneko.xerces.dom.DocumentImpl;
 import org.junit.Before;
 import org.junit.Test;
@@ -17,10 +20,10 @@ import org.owasp.validator.html.test.TestPolicy;
 import org.w3c.dom.Document;
 import org.w3c.dom.DocumentFragment;
 import org.w3c.dom.Element;
+import org.xml.sax.SAXException;
 import org.xml.sax.helpers.AttributesImpl;
 
 /** Exercises serialization directly, without parser normalization or policy filtering. */
-@SuppressWarnings("deprecation")
 public class ASHTMLSerializerTest {
   private TestPolicy policy;
   private Document document;
@@ -47,10 +50,8 @@ public class ASHTMLSerializerTest {
 
   @Test
   public void saxEventsEscapeUriAndCloseEmptyElementsLikeDomSerialization() throws Exception {
-    OutputFormat format = new OutputFormat();
-    format.setOmitXMLDeclaration(true);
-    format.setOmitDocumentType(true);
     StringWriter output = new StringWriter();
+    HtmlOutputFormat format = formatBuilder().build();
     ASHTMLSerializer serializer = new ASHTMLSerializer(output, format, policy);
     AttributesImpl attributes = new AttributesImpl();
     attributes.addAttribute("", "href", "href", "CDATA", "https://example.com/?q=\"x\"&next=1");
@@ -134,8 +135,9 @@ public class ASHTMLSerializerTest {
     String whitespace = "  first\n\tsecond  ";
     pre.appendChild(document.createTextNode(whitespace));
     fragment.appendChild(pre);
-
-    assertEquals("<pre>" + whitespace + "</pre>", serialize(policy, true, false).trim());
+    assertEquals(
+        "<pre>" + whitespace + "</pre>",
+        serialize(policy, true, false).trim());
   }
 
   @Test
@@ -154,6 +156,179 @@ public class ASHTMLSerializerTest {
     fragment.appendChild(document.createComment(" second "));
 
     assertEquals("<!-- first --><!-- second -->", serialize(policy, false, false));
+  }
+
+  @Test
+  public void saxWritesLeadingCommentsAfterDoctypeBeforeFirstElement() throws Exception {
+    StringWriter output = new StringWriter();
+    HtmlOutputFormat format = formatBuilder().omitDocumentType(false).build();
+    ASHTMLSerializer serializer = new ASHTMLSerializer(output, format, policy);
+
+    serializer.startDocument();
+    saxComment(serializer, " first ");
+    saxComment(serializer, " second ");
+    serializer.startElement("", "div", "div", new AttributesImpl());
+    serializer.endElement("", "div", "div");
+    serializer.endDocument();
+
+    assertEquals(
+        "<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" "
+            + "\"http://www.w3.org/TR/html4/strict.dtd\">\n"
+            + "<!-- first --><!-- second --><div></div>",
+        output.toString());
+  }
+
+  @Test
+  public void saxWritesLeadingCommentsWhenDoctypeIsOmitted() throws Exception {
+    StringWriter output = new StringWriter();
+    HtmlOutputFormat format = formatBuilder().build();
+    ASHTMLSerializer serializer = new ASHTMLSerializer(output, format, policy);
+
+    serializer.startDocument();
+    saxComment(serializer, " before ");
+    serializer.startElement("", "div", "div", new AttributesImpl());
+    serializer.endElement("", "div", "div");
+    serializer.endDocument();
+
+    assertEquals("<!-- before --><div></div>", output.toString());
+  }
+
+  @Test
+  public void saxDefersCommentsBetweenTopLevelElementsUntilEndDocument() throws Exception {
+    StringWriter output = new StringWriter();
+    HtmlOutputFormat format = formatBuilder().build();
+    ASHTMLSerializer serializer = new ASHTMLSerializer(output, format, policy);
+
+    serializer.startDocument();
+    serializer.startElement("", "div", "div", new AttributesImpl());
+    serializer.endElement("", "div", "div");
+    saxComment(serializer, " between ");
+    serializer.startElement("", "br", "br", new AttributesImpl());
+    serializer.endElement("", "br", "br");
+    serializer.endDocument();
+
+    // Preserve Xerces' fragment-ordering quirk: this comment follows both root elements.
+    assertEquals("<div></div><br/><!-- between -->", output.toString());
+  }
+
+  @Test
+  public void saxFlushesTrailingCommentsAtEndDocument() throws Exception {
+    StringWriter output = new StringWriter();
+    HtmlOutputFormat format = formatBuilder().build();
+    ASHTMLSerializer serializer = new ASHTMLSerializer(output, format, policy);
+
+    serializer.startDocument();
+    serializer.startElement("", "div", "div", new AttributesImpl());
+    serializer.endElement("", "div", "div");
+    saxComment(serializer, " first ");
+    saxComment(serializer, " second ");
+    serializer.endDocument();
+
+    assertEquals("<div></div><!-- first --><!-- second -->", output.toString());
+  }
+
+  @Test
+  public void saxFlushesCommentOnlyInputWithoutAddingDoctype() throws Exception {
+    StringWriter output = new StringWriter();
+    HtmlOutputFormat format = formatBuilder().omitDocumentType(false).build();
+    ASHTMLSerializer serializer = new ASHTMLSerializer(output, format, policy);
+
+    serializer.startDocument();
+    saxComment(serializer, " first ");
+    saxComment(serializer, " second ");
+    serializer.endDocument();
+
+    // Without an element there is no doctype, but endDocument must still emit the comments.
+    assertEquals("<!-- first --><!-- second -->", output.toString());
+  }
+
+  @Test
+  public void saxFormatsPendingCommentsOnSeparateLines() throws Exception {
+    StringWriter output = new StringWriter();
+    HtmlOutputFormat format = formatBuilder().indent(2).build();
+    ASHTMLSerializer serializer = new ASHTMLSerializer(output, format, policy);
+
+    serializer.startDocument();
+    saxComment(serializer, " first ");
+    saxComment(serializer, " second ");
+    serializer.startElement("", "div", "div", new AttributesImpl());
+    serializer.endElement("", "div", "div");
+    saxComment(serializer, " last ");
+    serializer.endDocument();
+
+    assertEquals(
+        "<!-- first -->\n<!-- second -->\n<div></div>\n<!-- last -->\n", output.toString());
+  }
+
+  private void saxComment(ASHTMLSerializer serializer, String value) throws SAXException {
+    char[] chars = value.toCharArray();
+    serializer.comment(chars, 0, chars.length);
+  }
+
+  @Test
+  public void usesHtml4NamesForInternationalEntities() throws Exception {
+    fragment.appendChild(
+        document.createTextNode("\u00a0\u00e4\u20ac\u03a3\u2014\u4e2d\uD83D\uDC95\u0160\u0161"));
+
+    assertEquals(
+        "&nbsp;&auml;&euro;&Sigma;&mdash;\u4e2d\uD83D\uDC95\u0160\u0161",
+        serialize(
+            policy.cloneWithDirective(Policy.ENTITY_ENCODE_INTL_CHARS, "true"), false, false));
+  }
+
+  @Test
+  public void formattedTextKeepsHistoricalLineWidthAndIndentation() throws Exception {
+    Element div = document.createElement("div");
+    div.appendChild(document.createTextNode(String.join(" ", Collections.nCopies(20, "word"))));
+    fragment.appendChild(div);
+
+    assertEquals(
+        "<div>"
+            + String.join(" ", Collections.nCopies(13, "word"))
+            + "\n  "
+            + String.join(" ", Collections.nCopies(7, "word"))
+            + "</div>\n",
+        serialize(policy, true, false));
+  }
+
+  @Test
+  public void propagatesDomWriterFailures() {
+    fragment.appendChild(document.createTextNode("text"));
+    HtmlOutputFormat format = formatBuilder().build();
+    ASHTMLSerializer serializer = new ASHTMLSerializer(failingWriter(), format, policy);
+
+    assertThrows(IOException.class, () -> serializer.serialize(fragment));
+  }
+
+  @Test
+  public void propagatesSaxWriterFailures() {
+    HtmlOutputFormat format = formatBuilder().build();
+    ASHTMLSerializer serializer = new ASHTMLSerializer(failingWriter(), format, policy);
+
+    assertThrows(
+        org.xml.sax.SAXException.class,
+        () -> {
+          serializer.startDocument();
+          serializer.characters("text".toCharArray(), 0, 4);
+          serializer.endDocument();
+        });
+  }
+
+  private Writer failingWriter() {
+    return new Writer() {
+      @Override
+      public void write(char[] chars, int offset, int length) throws IOException {
+        throw new IOException("expected write failure");
+      }
+
+      @Override
+      public void flush() throws IOException {
+        throw new IOException("expected flush failure");
+      }
+
+      @Override
+      public void close() {}
+    };
   }
 
   @Test
@@ -192,17 +367,18 @@ public class ASHTMLSerializerTest {
 
   private String serialize(InternalPolicy configured, boolean indent, boolean preserveSpace)
       throws Exception {
-    OutputFormat format = new OutputFormat();
-    format.setOmitXMLDeclaration(true);
-    format.setOmitDocumentType(true);
-    format.setPreserveEmptyAttributes(true);
-    if (indent) {
-      format.setIndenting(true);
-      format.setIndent(2);
-    }
-    format.setPreserveSpace(preserveSpace);
+    HtmlOutputFormat outputFormat =
+        formatBuilder().indent(indent ? 2 : 0).preserveSpace(preserveSpace).build();
     StringWriter output = new StringWriter();
-    new ASHTMLSerializer(output, format, configured).serialize(fragment);
+    new ASHTMLSerializer(output, outputFormat, configured).serialize(fragment);
     return output.toString();
+  }
+
+  private HtmlOutputFormat.Builder formatBuilder() {
+    return HtmlOutputFormat.builder()
+        .omitDocumentType(true)
+        .preserveEmptyAttributes(true)
+        .preserveSpace(false)
+        .indent(0);
   }
 }

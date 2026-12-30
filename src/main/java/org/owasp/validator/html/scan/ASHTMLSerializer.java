@@ -1,270 +1,627 @@
 package org.owasp.validator.html.scan;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.Writer;
+import java.nio.charset.CharsetEncoder;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
-
-import org.apache.xml.serialize.ElementState;
-import org.apache.xml.serialize.HTMLdtd;
-import org.apache.xml.serialize.OutputFormat;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Properties;
+import java.util.Set;
 import org.owasp.validator.html.InternalPolicy;
 import org.owasp.validator.html.TagMatcher;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.w3c.dom.Attr;
-import org.w3c.dom.Comment;
-import org.w3c.dom.Element;
+import org.w3c.dom.DocumentFragment;
 import org.w3c.dom.NamedNodeMap;
 import org.w3c.dom.Node;
+import org.xml.sax.Attributes;
+import org.xml.sax.SAXException;
+import org.xml.sax.ext.DefaultHandler2;
+import org.xml.sax.helpers.AttributesImpl;
 
-@SuppressWarnings("deprecation")
-public class ASHTMLSerializer extends org.apache.xml.serialize.HTMLSerializer {
+/**
+ * Serializes sanitized HTML fragments and SAX events using AntiSamy's output policy. Instances
+ * belong to one scan and must not be shared between threads. This class does not sanitize input.
+ */
+public class ASHTMLSerializer extends DefaultHandler2 {
+  // Elements previously recognized by HTMLdtd.isEmptyTag(...).
+  private static final Set<String> EMPTY_TAGS =
+      tags("area base basefont br col frame hr img input isindex link meta param");
+  // Extra cases from ASHTMLSerializerOld.isSelfClosingTag(...), excluding duplicates above.
+  private static final Set<String> ADDITIONAL_SELF_CLOSING_TAGS = tags("embed source track wbr");
+  private static final Set<String> PRESERVE_SPACE_TAGS = tags("pre script noscript style textarea");
+  private static final Map<String, Set<String>> BOOLEAN_ATTRIBUTES = booleanAttributes();
+  // Character-to-name lookup previously provided by HTMLdtd.fromChar(...).
+  private static final Map<Integer, String> ENTITY_NAMES_BY_CHARACTER = entities();
+  // Previously HTMLdtd.HTMLPublicId and HTMLdtd.HTMLSystemId.
+  private static final String HTML_PUBLIC_ID = "-//W3C//DTD HTML 4.01//EN";
+  private static final String HTML_SYSTEM_ID = "http://www.w3.org/TR/html4/strict.dtd";
 
-  private static final Logger logger = LoggerFactory.getLogger(ASHTMLSerializer.class);
-  private boolean encodeAllPossibleEntities;
+  private final InternalPolicy policy;
+  private final HtmlOutputFormat format;
+  private final CharsetEncoder encoding;
+  private final boolean unicodeEncoding;
   private final TagMatcher allowedEmptyTags;
   private final TagMatcher requireClosingTags;
+  private final Layout output;
+  private final Deque<ElementState> elements = new ArrayDeque<>();
+  private final List<String> pendingComments = new ArrayList<>();
+  private boolean started;
 
-  public ASHTMLSerializer(Writer w, OutputFormat format, InternalPolicy policy) {
-    super(w, format);
-    this.allowedEmptyTags = policy.getAllowedEmptyTags();
-    this.requireClosingTags = policy.getRequiresClosingTags();
-    this.encodeAllPossibleEntities = policy.isEntityEncodeIntlCharacters();
+  /** Creates an HTML serializer using explicit output settings and the tag/entity policy. */
+  public ASHTMLSerializer(Writer writer, HtmlOutputFormat format, InternalPolicy policy) {
+    this.policy = Objects.requireNonNull(policy, "policy");
+    this.format = Objects.requireNonNull(format, "format");
+    encoding = format.getEncoding().newEncoder();
+    unicodeEncoding =
+        format.getEncoding().name().startsWith("UTF-")
+            || "GB2312".equalsIgnoreCase(format.getEncoding().name());
+    allowedEmptyTags = policy.getAllowedEmptyTags();
+    requireClosingTags = policy.getRequiresClosingTags();
+    output = new Layout(Objects.requireNonNull(writer, "writer"), format);
+    reset();
   }
 
-  @Override
-  protected String getEntityRef(int charToPrint) {
-    if (encodeAllPossibleEntities || Constants.big5CharsToEncode.indexOf(charToPrint) != -1)
-      return super.getEntityRef(charToPrint);
-    return null;
+  /** Writes a sanitized DOM fragment without taking ownership of the writer. */
+  public void serialize(DocumentFragment fragment) throws IOException {
+    Objects.requireNonNull(fragment, "fragment");
+    reset();
+    writeNode(fragment);
+    output.flush();
   }
 
-  /**
-   * Overrides the base class to fix a bug where comment nodes that are direct children of a
-   * DocumentFragment (i.e. at the document root level) are silently dropped even when
-   * preserveComments=true. The Xerces HTMLSerializer only handles COMMENT_NODE inside element
-   * serialization, never when isDocumentState() is true. We intercept comment nodes here and
-   * print them directly; all other node types fall through to the base implementation.
-   */
-  @Override
-  protected void serializeNode(Node node) throws IOException {
-    if (node.getNodeType() == Node.COMMENT_NODE && isDocumentState()) {
-      // Base class drops comment nodes at document/fragment root level — emit them explicitly.
-      _printer.printText("<!--");
-      _printer.printText(((Comment) node).getData());
-      _printer.printText("-->");
-    } else {
-      super.serializeNode(node);
-    }
+  private void reset() {
+    elements.clear();
+    elements.push(new ElementState(null, format.isPreserveSpace()));
+    pendingComments.clear();
+    started = false;
+    output.reset();
   }
 
-  /**
-   * Called to serialize a DOM element. Equivalent to calling {@link #startElement}, {@link
-   * #endElement} and serializing everything inbetween, but better optimized.
-   */
-  @Override
-  protected void serializeElement(Element elem) throws IOException {
-    Attr attr;
-    NamedNodeMap attrMap;
-    int i;
-    Node child;
-    ElementState state;
-    boolean preserveSpace;
-    String name;
-    String value;
-    String tagName;
-
-    tagName = elem.getTagName();
-    state = getElementState();
-    if (isDocumentState()) {
-      // If this is the root element handle it differently.
-      // If the first root element in the document, serialize
-      // the document's DOCTYPE. Space preserving defaults
-      // to that of the output format.
-      if (!_started) startDocument(tagName);
-    } else {
-      // For any other element, if first in parent, then
-      // close parent's opening tag and use the parnet's
-      // space preserving.
-      if (state.empty) _printer.printText('>');
-      // Indent this element on a new line if the first
-      // content of the parent element or immediately
-      // following an element.
-      if (_indenting && !state.preserveSpace && (state.empty || state.afterElement))
-        _printer.breakLine();
-    }
-    preserveSpace = state.preserveSpace;
-
-    // Do not change the current element state yet.
-    // This only happens in endElement().
-
-    // XHTML: element names are lower case, DOM will be different
-    _printer.printText('<');
-    _printer.printText(tagName);
-    _printer.indent();
-
-    // Lookup the element's attribute, but only print specified
-    // attributes. (Unspecified attributes are derived from the DTD.
-    // For each attribute print it's name and value as one part,
-    // separated with a space so the element can be broken on
-    // multiple lines.
-    attrMap = elem.getAttributes();
-    if (attrMap != null) {
-      for (i = 0; i < attrMap.getLength(); ++i) {
-        attr = (Attr) attrMap.item(i);
-        name = attr.getName().toLowerCase(Locale.ENGLISH);
-        value = attr.getValue();
-        if (attr.getSpecified()) {
-          _printer.printSpace();
-          // HTML: Empty values print as attribute name, no value.
-          // HTML: URI attributes will print unescaped
-          if (value == null) {
-            value = "";
-          }
-          if (!_format.getPreserveEmptyAttributes() && value.length() == 0)
-            _printer.printText(name);
-          else if (HTMLdtd.isURI(tagName, name)) {
-            _printer.printText(name);
-            _printer.printText("=\"");
-            _printer.printText(escapeURI(value));
-            _printer.printText('"');
-          } else if (HTMLdtd.isBoolean(tagName, name)) _printer.printText(name);
-          else {
-            _printer.printText(name);
-            _printer.printText("=\"");
-            printEscaped(value);
-            _printer.printText('"');
+  private void writeNode(Node node) throws IOException {
+    switch (node.getNodeType()) {
+      case Node.DOCUMENT_FRAGMENT_NODE:
+      case Node.DOCUMENT_NODE:
+        for (Node child = node.getFirstChild(); child != null; child = child.getNextSibling()) {
+          writeNode(child);
+        }
+        break;
+      case Node.ELEMENT_NODE:
+        AttributesImpl attributes = new AttributesImpl();
+        NamedNodeMap source = node.getAttributes();
+        for (int i = 0; i < source.getLength(); i++) {
+          Attr attribute = (Attr) source.item(i);
+          if (attribute.getSpecified()) {
+            attributes.addAttribute("", "", attribute.getName(), "CDATA", attribute.getValue());
           }
         }
-      }
-    }
-    if (HTMLdtd.isPreserveSpace(tagName)) preserveSpace = true;
-
-    // If element has children, or if element is not an empty tag,
-    // serialize an opening tag.
-    if (elem.hasChildNodes() || !HTMLdtd.isEmptyTag(tagName)) {
-      // Enter an element state, and serialize the children
-      // one by one. Finally, end the element.
-      state = enterElementState(null, null, tagName, preserveSpace);
-
-      // Prevents line breaks inside A/TD
-      if (tagName.equalsIgnoreCase("A") || tagName.equalsIgnoreCase("TD")) {
-        state.empty = false;
-        _printer.printText('>');
-      }
-
-      // Handle SCRIPT and STYLE specifically by changing the
-      // state of the current element to CDATA (XHTML) or
-      // unescaped (HTML).
-      if (tagName.equalsIgnoreCase("SCRIPT") || tagName.equalsIgnoreCase("STYLE")) {
-        // HTML: Print contents unescaped
-        state.unescaped = true;
-      }
-      child = elem.getFirstChild();
-      while (child != null) {
-        serializeNode(child);
-        child = child.getNextSibling();
-      }
-      endElementIO(null, null, tagName);
-    } else {
-      _printer.unindent();
-      // XHTML: Close empty tag with ' />' so it's XML and HTML compatible.
-      // HTML: Empty tags are defined as such in DTD no in document.
-      if (!elem.hasChildNodes() && isAllowedEmptyTag(tagName))
-        if (isSelfClosingTag(tagName) && !requiresClosingTag(tagName)) {
-          _printer.printText("/>");
+        if (openElement(node.getNodeName(), attributes, !node.hasChildNodes())) {
+          for (Node child = node.getFirstChild(); child != null; child = child.getNextSibling()) {
+            writeNode(child);
+          }
+          closeElement();
         }
-        else {
-          _printer.printText("></");
-          _printer.printText(tagName);
-          _printer.printText('>');
+        break;
+      case Node.TEXT_NODE:
+        String text = node.getNodeValue();
+        if (!output.indenting || current().preserveSpace || !text.trim().isEmpty()) {
+          writeCharacters(text);
         }
-      else _printer.printText('>');
-      // After element but parent element is no longer empty.
-      state.afterElement = true;
-      state.empty = false;
-      if (isDocumentState()) _printer.flush();
+        break;
+      case Node.CDATA_SECTION_NODE:
+        content();
+        output.print("<![CDATA[" + node.getNodeValue().replace("]]>", "]]]]><![CDATA[>") + "]]>");
+        break;
+      case Node.COMMENT_NODE:
+        writeComment(node.getNodeValue(), true);
+        break;
+      case Node.PROCESSING_INSTRUCTION_NODE:
+        writeProcessingInstruction(node.getNodeName(), node.getNodeValue());
+        break;
+      default:
+        // The scanner removes unsupported nodes before serialization.
+        break;
     }
   }
 
   @Override
-  public void endElementIO(String namespaceURI, String localName, String rawName)
-      throws IOException {
-
-    ElementState state;
-
-    // Works much like content() with additions for closing an element. Note the different checks
-    // for the closed element's state and the parent element's state.
-    _printer.unindent();
-    state = getElementState();
-
-    if (state.empty && isAllowedEmptyTag(rawName)) {
-      if (isSelfClosingTag(rawName) && !requiresClosingTag(rawName)) {
-        _printer.printText("/>");
-      }
-      else {
-        _printer.printText("></");
-        _printer.printText(rawName);
-        _printer.printText('>');
-      }
-    } else {
-      if (state.empty) _printer.printText('>');
-      // This element is not empty and that last content was another element, so print a line break
-      // before that last element and this element's closing tag. [keith] Provided this is not an
-      // anchor. HTML: some elements do not print closing tag (e.g. LI)
-      if (rawName == null
-          || !HTMLdtd.isOnlyOpening(rawName)
-          || HTMLdtd.isOptionalClosing(rawName)) {
-        if (_indenting && !state.preserveSpace && state.afterElement) _printer.breakLine();
-        // Must leave CData section first (Illegal in HTML, but still)
-        if (state.inCData) _printer.printText("]]>");
-        _printer.printText("</");
-        _printer.printText(state.rawName);
-        _printer.printText('>');
-      }
-    }
-
-    // Leave the element state and update that of the parent (if we're not root) to not empty and
-    // after element.
-    state = leaveElementState();
-    // Temporary hack to prevent line breaks inside A/TD
-    if (rawName == null || (!rawName.equalsIgnoreCase("A") && !rawName.equalsIgnoreCase("TD")))
-      state.afterElement = true;
-    state.empty = false;
-    if (isDocumentState()) _printer.flush();
+  public void startDocument() {
+    reset();
   }
 
-  /*
-   * The override is to use printEscaped() which already escapes entity references
-   * and writes them in the final serialized string. As escapeURI() is called like
-   * "printer.printText(escapeURI(value))", if the URI is returned here it would
-   * be double-printed and that is why the return value is an empty string.
-   */
   @Override
-  protected String escapeURI(String uri) {
+  public void endDocument() throws SAXException {
     try {
-      printEscaped(uri);
+      writePendingComments();
+      output.flush();
     } catch (IOException e) {
-      logger.error("URI escaping failed for value: " + uri);
+      throw new SAXException(e);
     }
-    return "";
   }
 
-  private boolean requiresClosingTag(String tagName) {
-    return requireClosingTags.matches(tagName);
+  @Override
+  public void startElement(
+      String namespaceURI, String localName, String rawName, Attributes attributes)
+      throws SAXException {
+    try {
+      openElement(rawName == null || rawName.isEmpty() ? localName : rawName, attributes, false);
+    } catch (IOException e) {
+      throw new SAXException(e);
+    }
   }
 
-  private boolean isAllowedEmptyTag(String tagName) {
-    return allowedEmptyTags.matches(tagName);
+  @Override
+  public void endElement(String namespaceURI, String localName, String rawName)
+      throws SAXException {
+    try {
+      if (elements.size() == 1) {
+        throw new SAXException("No open HTML element");
+      }
+      closeElement();
+    } catch (IOException e) {
+      throw new SAXException(e);
+    }
   }
 
-  private boolean isSelfClosingTag(String rawName) {
-      return HTMLdtd.isEmptyTag(rawName)
-              || "link".equals(rawName)
-              || "wbr".equals(rawName)
-              || "embed".equals(rawName)
-              || "area".equals(rawName)
-              || "source".equals(rawName)
-              || "track".equals(rawName);
+  @Override
+  public void characters(char[] chars, int start, int length) throws SAXException {
+    try {
+      writeCharacters(new String(chars, start, length));
+    } catch (IOException e) {
+      throw new SAXException(e);
+    }
+  }
+
+  @Override
+  public void ignorableWhitespace(char[] chars, int start, int length) throws SAXException {
+    if (output.indenting) {
+      try {
+        content();
+        output.currentIndent = 0;
+        output.print(new String(chars, start, length));
+      } catch (IOException e) {
+        throw new SAXException(e);
+      }
+    }
+  }
+
+  @Override
+  public void comment(char[] chars, int start, int length) throws SAXException {
+    try {
+      writeComment(new String(chars, start, length), false);
+    } catch (IOException e) {
+      throw new SAXException(e);
+    }
+  }
+
+  @Override
+  public void processingInstruction(String target, String data) throws SAXException {
+    try {
+      writeProcessingInstruction(target, data);
+    } catch (IOException e) {
+      throw new SAXException(e);
+    }
+  }
+
+  private boolean openElement(String name, Attributes attributes, boolean noChildren)
+      throws IOException {
+    ElementState parent = current();
+    if (elements.size() == 1) {
+      if (!started) {
+        started = true;
+        writeDoctype();
+        writePendingComments();
+      }
+    } else {
+      if (parent.empty) {
+        output.print(">");
+      }
+      if (output.indenting && !parent.preserveSpace && (parent.empty || parent.afterElement)) {
+        output.newline();
+      }
+    }
+
+    String htmlName = name.toLowerCase(Locale.ENGLISH);
+    output.print("<" + name);
+    output.indent();
+    if (attributes != null) {
+      for (int i = 0; i < attributes.getLength(); i++) {
+        String attributeName = attributes.getQName(i).toLowerCase(Locale.ENGLISH);
+        String value = attributes.getValue(i);
+        output.space();
+        output.print(attributeName);
+        if (!format.isPreserveEmptyAttributes() && (value == null || value.isEmpty())) {
+          continue;
+        }
+        if (!BOOLEAN_ATTRIBUTES
+            .getOrDefault(htmlName, Collections.emptySet())
+            .contains(attributeName)) {
+          output.print("=\"");
+          writeEscaped(value == null ? "" : value);
+          output.print("\"");
+        }
+      }
+    }
+
+    if (noChildren && EMPTY_TAGS.contains(htmlName)) {
+      output.unindent();
+      if (allowedEmptyTags.matches(name)) {
+        writeEmptyClose(name);
+      } else {
+        output.print(">");
+      }
+      parent.empty = false;
+      parent.afterElement = true;
+      if (elements.size() == 1) {
+        output.flush();
+      }
+      return false;
+    }
+
+    ElementState state =
+        new ElementState(name, parent.preserveSpace || PRESERVE_SPACE_TAGS.contains(htmlName));
+    elements.push(state);
+    if ("a".equals(htmlName) || "td".equals(htmlName)) {
+      output.print(">");
+      state.empty = false;
+    }
+    return true;
+  }
+
+  private void closeElement() throws IOException {
+    output.unindent();
+    ElementState state = elements.pop();
+    String name = state.name;
+    String htmlName = name.toLowerCase(Locale.ENGLISH);
+    if (state.empty && allowedEmptyTags.matches(name)) {
+      writeEmptyClose(name);
+    } else {
+      if (state.empty) {
+        output.print(">");
+      }
+      if (!EMPTY_TAGS.contains(htmlName) || "frame".equals(htmlName)) {
+        if (output.indenting && !state.preserveSpace && state.afterElement) {
+          output.newline();
+        }
+        output.print("</" + name + ">");
+      }
+    }
+    ElementState parent = current();
+    if (!"a".equals(htmlName) && !"td".equals(htmlName)) {
+      parent.afterElement = true;
+    }
+    parent.empty = false;
+    if (elements.size() == 1) {
+      output.flush();
+    }
+  }
+
+  private void writeEmptyClose(String name) throws IOException {
+    String htmlName = name.toLowerCase(Locale.ENGLISH);
+    if ((EMPTY_TAGS.contains(htmlName) || ADDITIONAL_SELF_CLOSING_TAGS.contains(htmlName))
+        && !requireClosingTags.matches(name)) {
+      output.print("/>");
+    } else {
+      output.print("></" + name + ">");
+    }
+  }
+
+  private ElementState current() {
+    return elements.peek();
+  }
+
+  private ElementState content() throws IOException {
+    ElementState state = current();
+    if (elements.size() > 1) {
+      if (state.empty) {
+        output.print(">");
+        state.empty = false;
+      }
+      state.afterElement = false;
+    }
+    return state;
+  }
+
+  private void writeCharacters(String text) throws IOException {
+    ElementState state = content();
+    boolean raw = "script".equalsIgnoreCase(state.name) || "style".equalsIgnoreCase(state.name);
+    int nextIndent = output.nextIndent;
+    if (state.preserveSpace) {
+      output.nextIndent = 0;
+    }
+    for (int i = 0; i < text.length(); i++) {
+      char ch = text.charAt(i);
+      if (!state.preserveSpace
+          && (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f')) {
+        output.space();
+      } else if (raw || (state.preserveSpace && (ch == '\n' || ch == '\r'))) {
+        output.print(String.valueOf(ch));
+      } else {
+        writeEscaped(String.valueOf(ch));
+      }
+    }
+    output.nextIndent = nextIndent;
+  }
+
+  private void writeEscaped(String value) throws IOException {
+    for (int i = 0; i < value.length(); ) {
+      int ch = value.codePointAt(i);
+      i += Character.charCount(ch);
+      String entity =
+          policy.isEntityEncodeIntlCharacters() || Constants.big5CharsToEncode.indexOf(ch) >= 0
+              ? ENTITY_NAMES_BY_CHARACTER.get(ch)
+              : null;
+      if (entity != null) {
+        output.print("&" + entity + ";");
+      } else if (ch == '\t'
+          || ch == '\n'
+          || ch == '\r'
+          || (ch >= 32 && ch != 127 && (unicodeEncoding || encoding.canEncode((char) ch)))) {
+        output.print(new String(Character.toChars(ch)));
+      } else {
+        output.print("&#x" + Integer.toHexString(ch) + ";");
+      }
+    }
+  }
+
+  private void writeComment(String value, boolean dom) throws IOException {
+    // The historical DOM override emits root comments even when omitComments is set.
+    if (dom && elements.size() == 1) {
+      output.print("<!--" + value + "-->");
+      return;
+    }
+    if (format.isOmitComments()) {
+      return;
+    }
+    if (elements.size() == 1) {
+      pendingComments.add("<!--" + value + "-->");
+      return;
+    }
+    ElementState state = content();
+    if (output.indenting && !state.preserveSpace) {
+      output.newline();
+    }
+    int end = value.indexOf("-->");
+    output.print("<!--" + (end < 0 ? value : value.substring(0, end)) + "-->");
+  }
+
+  private void writeDoctype() throws IOException {
+    if (format.isOmitDocumentType()) {
+      return;
+    }
+    String publicId = format.getDoctypePublic();
+    String systemId = format.getDoctypeSystem();
+    if (publicId == null && systemId == null) {
+      publicId = HTML_PUBLIC_ID;
+      systemId = HTML_SYSTEM_ID;
+    }
+    if (publicId != null) {
+      output.print("<!DOCTYPE HTML PUBLIC ");
+      writeDoctypeId(publicId);
+      if (systemId != null) {
+        if (output.indenting) {
+          output.newline();
+          output.print("                      ");
+        } else {
+          output.print(" ");
+        }
+        writeDoctypeId(systemId);
+      }
+    } else {
+      output.print("<!DOCTYPE HTML SYSTEM ");
+      writeDoctypeId(systemId);
+    }
+    output.print(">");
+    output.newline();
+  }
+
+  private void writeDoctypeId(String value) throws IOException {
+    output.print("\"");
+    for (int i = 0; i < value.length(); i++) {
+      char ch = value.charAt(i);
+      output.print(
+          ch == '"' || ch < 32 || ch > 127 ? "%" + Integer.toHexString(ch) : String.valueOf(ch));
+    }
+    output.print("\"");
+  }
+
+  /**
+   * Retains legacy SAX ordering: leading comments follow the doctype before the first element;
+   * later top-level comments are emitted at endDocument, even when they occur between fragment
+   * roots. Comment-only SAX input is also flushed at endDocument. DOM root comments bypass this
+   * queue.
+   */
+  private void writePendingComments() throws IOException {
+    for (String comment : pendingComments) {
+      output.print(comment);
+      if (output.indenting) {
+        output.newline();
+      }
+    }
+    pendingComments.clear();
+  }
+
+  private void writeProcessingInstruction(String target, String data) throws IOException {
+    content();
+    output.print("<?" + target + (data == null || data.isEmpty() ? "" : " " + data) + ">");
+  }
+
+  private static Set<String> tags(String names) {
+    return Collections.unmodifiableSet(new HashSet<>(Arrays.asList(names.split(" "))));
+  }
+
+  private static Map<String, Set<String>> booleanAttributes() {
+    Map<String, Set<String>> result = new HashMap<>();
+    for (String entry :
+        new String[] {
+          "button:disabled",
+          "dir:compact",
+          "dl:compact",
+          "frame:noresize",
+          "hr:noshade",
+          "image:ismap",
+          "input:defaultchecked checked readonly disabled",
+          "link:link",
+          "menu:compact",
+          "object:declare",
+          "ol:compact",
+          "optgroup:disabled",
+          "option:default-selected selected disabled",
+          "script:defer",
+          "select:multiple disabled",
+          "style:disabled",
+          "td:nowrap",
+          "th:nowrap",
+          "textarea:disabled readonly",
+          "ul:compact"
+        }) {
+      String[] parts = entry.split(":", 2);
+      result.put(parts[0], tags(parts[1]));
+    }
+    return Collections.unmodifiableMap(result);
+  }
+
+  private static Map<Integer, String> entities() {
+    Properties names = new Properties();
+    try (InputStream source =
+        ASHTMLSerializer.class.getResourceAsStream("html-entities.properties")) {
+      if (source == null) {
+        throw new IllegalStateException("Missing HTML entity definitions");
+      }
+      names.load(source);
+    } catch (IOException e) {
+      throw new IllegalStateException("Cannot load HTML entity definitions", e);
+    }
+    Map<Integer, String> result = new HashMap<>();
+    for (String codePoint : names.stringPropertyNames()) {
+      result.put(Integer.parseInt(codePoint), names.getProperty(codePoint));
+    }
+    return Collections.unmodifiableMap(result);
+  }
+
+  private static final class ElementState {
+    private final String name;
+    private final boolean preserveSpace;
+    private boolean empty = true;
+    private boolean afterElement;
+
+    private ElementState(String name, boolean preserveSpace) {
+      this.name = name;
+      this.preserveSpace = preserveSpace;
+    }
+  }
+
+  /** Buffers at most a line and a word, retaining streaming output with configurable layout. */
+  private static final class Layout {
+    private final Writer writer;
+    private final HtmlOutputFormat format;
+    private final boolean indenting;
+    private final StringBuilder line = new StringBuilder();
+    private final StringBuilder word = new StringBuilder();
+    private int spaces;
+    private int currentIndent;
+    private int nextIndent;
+
+    private Layout(Writer writer, HtmlOutputFormat format) {
+      this.writer = writer;
+      this.format = format;
+      this.indenting = format.isIndenting();
+    }
+
+    private void reset() {
+      line.setLength(0);
+      word.setLength(0);
+      spaces = 0;
+      currentIndent = 0;
+      nextIndent = 0;
+    }
+
+    private void print(String text) throws IOException {
+      if (indenting) {
+        word.append(text);
+      } else {
+        writer.write(text);
+      }
+    }
+
+    private void space() throws IOException {
+      if (!indenting) {
+        writer.write(' ');
+        return;
+      }
+      if (word.length() > 0) {
+        if (format.getLineWidth() > 0
+            && currentIndent + line.length() + spaces + word.length() > format.getLineWidth()) {
+          writeLine();
+          writer.write(indenting ? format.getLineSeparator() : "\n");
+        }
+        appendWord();
+      }
+      spaces++;
+    }
+
+    private void appendWord() {
+      if (word.length() > 0) {
+        while (spaces > 0) {
+          line.append(' ');
+          spaces--;
+        }
+        line.append(word);
+        word.setLength(0);
+      }
+    }
+
+    private void newline() throws IOException {
+      if (indenting) {
+        appendWord();
+        writeLine();
+      }
+      writer.write(indenting ? format.getLineSeparator() : "\n");
+    }
+
+    private void writeLine() throws IOException {
+      if (line.length() > 0) {
+        int indentation =
+            format.getLineWidth() > 0
+                ? Math.min(currentIndent, format.getLineWidth() / 2)
+                : currentIndent;
+        for (int i = 0; i < indentation; i++) {
+          writer.write(' ');
+        }
+        writer.write(line.toString());
+        line.setLength(0);
+        spaces = 0;
+        currentIndent = nextIndent;
+      }
+    }
+
+    private void indent() {
+      if (indenting) {
+        nextIndent += format.getIndent();
+      }
+    }
+
+    private void unindent() {
+      nextIndent = Math.max(0, nextIndent - format.getIndent());
+      if (line.length() + word.length() + spaces == 0) {
+        currentIndent = nextIndent;
+      }
+    }
+
+    private void flush() throws IOException {
+      if (indenting && (line.length() > 0 || word.length() > 0)) {
+        newline();
+      }
+      writer.flush();
+    }
   }
 }

@@ -32,7 +32,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.MissingResourceException;
 import java.util.ResourceBundle;
-import org.apache.xml.serialize.OutputFormat;
 import org.owasp.validator.html.CleanResults;
 import org.owasp.validator.html.InternalPolicy;
 import org.owasp.validator.html.Policy;
@@ -99,36 +98,29 @@ public abstract class AbstractAntiSamyScanner {
     errorMessages.add(ErrorMessageUtil.getMessage(messages, errorKey, objs));
   }
 
-  protected OutputFormat getOutputFormat() {
-
-    OutputFormat format = new OutputFormat();
-    format.setOmitXMLDeclaration(policy.isOmitXmlDeclaration());
-    format.setOmitDocumentType(policy.isOmitDoctypeDeclaration());
-    format.setPreserveEmptyAttributes(true);
-    format.setPreserveSpace(policy.isPreserveSpace());
-
-    if (policy.isFormatOutput()) {
-      format.setLineWidth(80);
-      format.setIndenting(true);
-      format.setIndent(2);
-    }
-
-    return format;
+  protected HtmlOutputFormat getOutputFormat() {
+    return HtmlOutputFormat.builder()
+        .omitDocumentType(policy.isOmitDoctypeDeclaration())
+        .preserveEmptyAttributes(true)
+        .preserveSpace(policy.isPreserveSpace())
+        .indent(policy.isFormatOutput() ? 2 : 0)
+        // Historically setIndenting(true) reset the earlier width of 80 to 72.
+        .lineWidth(72)
+        .build();
   }
 
-  protected org.apache.xml.serialize.HTMLSerializer getHTMLSerializer(
-      Writer w, OutputFormat format) {
-    return new ASHTMLSerializer(w, format, policy);
+  protected ASHTMLSerializer getHTMLSerializer(Writer writer) {
+    return new ASHTMLSerializer(writer, getOutputFormat(), policy);
   }
 
   /** Serializes a sanitized fragment using this scanner's policy and output settings. */
   protected void serializeHtml(DocumentFragment fragment, Writer writer) throws IOException {
-    getHTMLSerializer(writer, getOutputFormat()).serialize(fragment);
+    getHTMLSerializer(writer).serialize(fragment);
   }
 
   /** Returns a SAX handler that writes sanitized HTML using this scanner's output settings. */
   protected ContentHandler getHtmlContentHandler(Writer writer) {
-    return getHTMLSerializer(writer, getOutputFormat());
+    return getHTMLSerializer(writer);
   }
 
   protected String trim(String original, String cleaned) {
