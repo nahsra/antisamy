@@ -4,7 +4,7 @@
     <groupId>org.owasp.antisamy</groupId>
     <artifactId>antisamy</artifactId>
     <packaging>jar</packaging>
-    <version>1.7.9-atlassian-DCPL-4827-m003</version>
+    <version>1.7.9-atlassian-DCPL-4827-m003-SNAPSHOT</version>
 
     <distributionManagement>
         <repository>
@@ -68,14 +68,14 @@
         <connection>scm:git:git@github.com:nahsra/antisamy.git</connection>
         <url>scm:git:git@github.com:nahsra/antisamy.git</url>
         <developerConnection>scm:git:git@github.com:nahsra/antisamy.git</developerConnection>
-      <tag>antisamy-1.7.9-atlassian-DCPL-4827-m003</tag>
+      <tag>HEAD</tag>
   </scm>
 
     <properties>
         <fluido.version>2.1.0</fluido.version>
         <gpg.skip>true</gpg.skip><!-- by default skip gpg -->
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-        <project.build.outputTimestamp>2026-12-30T17:58:55Z</project.build.outputTimestamp>
+        <project.build.outputTimestamp>2026-12-30T17:58:59Z</project.build.outputTimestamp>
         <project.java.target>1.8</project.java.target>
         <version.findsecbugs>1.14.0</version.findsecbugs>
         <version.slf4j>2.0.20</version.slf4j>
