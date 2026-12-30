@@ -4,7 +4,7 @@
     <groupId>org.owasp.antisamy</groupId>
     <artifactId>antisamy</artifactId>
     <packaging>jar</packaging>
-    <version>1.7.9-atlassian-DCPL-4827-m003-SNAPSHOT</version>
+    <version>1.7.9-atlassian-DCPL-4827-m004-SNAPSHOT</version>
 
     <distributionManagement>
         <repository>
